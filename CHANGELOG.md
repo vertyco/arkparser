@@ -5,6 +5,54 @@ All notable changes to this project are documented here. Format loosely follows
 versioning on its **public Python API** (the output JSON schema is additive;
 legacy `ASVExport.exe` keys are frozen and never removed/renamed).
 
+## [0.9.3]
+
+### Fixed
+
+- Dinos uploaded straight from an obelisk (`ArkTamedDinosData`, no cryopod)
+  are exported again. Since 0.5.2 raw byte arrays parse as `bytes`, and the
+  cluster exporter only accepted a `list` for `DinoData`, so every such ASE
+  upload was silently dropped (4,199 on the live PvE cluster). Only cryopods
+  uploaded as items were reaching `ASV_Tamed`.
+- Cluster-uploaded tames are no longer de-duplicated. `export_cluster_uploads`
+  (and so `export_all` / `export_to_files` with a cluster) kept one record per
+  dino id for the whole cluster folder, so a dino copied into several players'
+  ARK data showed up once, hiding exactly the copies a dupe census looks for.
+  It also dropped an uploaded cryopod whose dino id the same file already
+  listed in `ArkTamedDinosData`, though an obelisk upload and a cryopod upload
+  are always separate uploads (live PvE: a Phoenix uploaded directly, then
+  twice more as cryopods days and months later, lost both cryopods). Every
+  upload is now its own record, as in legacy ASVExport. On the live PvE
+  cluster (cryopod uploads only, before the fix above) the cross-folder de-dup
+  alone hid 21 copies: 17 of 11 dino ids spread across players' files, plus 4
+  repeat cryopods inside single files.
+- ASA cryopods export their real dino id. Every ASA cryopod, on the map and in
+  cluster files, exported `dinoid` `"0"` (and no inventory `dino_id`), because
+  the id sits only inside the compressed "Dino" blob. It is now read from the
+  blob: unpacked, its property names are indexes into the engine's built-in
+  name table (DinoID1 23, DinoID2 25). The item's own `AssociatedDinoID1/2`
+  repeat the id on most pods but are missing or 0 on some, so they are not
+  used. ASA cluster tames also print `dinoid` in the ASA form (the 64-bit id),
+  matching the same dino on an ASA map; they used the ASE form before,
+  unnoticed while the id was always 0. On the 7 local ASA test maps all
+  46,510 cryopod tames now carry an id; the 43,401 pods with plain fields set
+  agree with the blob on every one.
+- ASA dinos uploaded straight from an obelisk are exported. Their `DinoData`
+  blob is not the ASE layout, so they were dropped (and, once bytes were
+  accepted, a few came out as junk: full class path, level 1, `dinoid` `"0"`).
+  They are now built from the entry's plain fields: `DinoID1` / `DinoID2`,
+  `DinoNameInMap` (class) and `DinoName` (name, level, species); stats and
+  colors stay unset. Live ASA PvE cluster: 212 such uploads now appear.
+
+### Added
+
+- `cluster_file` on every cluster-uploaded `ASV_Tamed` record: the name of the
+  cluster file the creature was uploaded in, which is the uploading player's
+  id (Xbox/Steam id on ASE, hex platform UUID on ASA). It says whose file holds
+  each copy of a dino; `uploadedTime` separates repeat uploads inside one file.
+  `null` when the cloud inventory was loaded from bytes. Map tames do not carry
+  the key.
+
 ## [0.7.5]
 
 ### Fixed

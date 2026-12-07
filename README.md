@@ -264,6 +264,7 @@ The legacy ASVExport.exe emitted only the visible 8 stats (`hp`, `stam`, `melee`
 | `harvest_resource_levels` | added | `HarvestResourceLevels`, per-resource harvest levels (mortar / feeding trough variants). |
 | `wild_spawn_region` | added | `OriginalNPCVolumeName`, name of the `NPCZoneVolume` where this creature first spawned. Lets consumers answer "where on the map did this tame originate". |
 | `downloaded_at` | added | ISO 8601 datetime of the last cluster/obelisk download (`DinoDownloadedAtTime`). `null` when the creature was never cluster-downloaded. |
+| `cluster_file` | added | Cluster-uploaded tames only (the records `export_cluster_uploads` adds; map tames do not carry the key). Name of the cluster file the creature was uploaded in. Cluster files have no extension, so this is the uploading player's id: Xbox/Steam id on ASE, hex platform UUID on ASA, the same id that names their `.arkprofile`. Every upload is its own record, so a dino copied into several players' cluster files repeats once per upload: `cluster_file` says whose file holds each copy, and `uploadedTime` separates repeat uploads inside one file. `null` when the cloud inventory was loaded from bytes and has no file name. |
 | `original_created` | added | ISO 8601 datetime of the dino's first spawn (`OriginalCreationTime`), e.g. when the egg was laid or the wild dino spawned. Distinct from `tamed_at`. |
 | `next_mating_at` | added | ISO 8601 datetime when the next mating is allowed (`NextAllowedMatingTime`). `null` when no cooldown is set. |
 | `last_stasis` | added | ISO 8601 datetime of `LastEnterStasisTime` (last time the creature entered stasis). |
@@ -457,7 +458,7 @@ data = export_cloud_inventory(cloud)
 Each `ASV_Items` entry carries `itemId`, `qty`, `blueprint`, `id` (combined ItemID1_ItemID2), `uploadedTime` (ISO 8601 with UTC offset), and item-class-specific stats (`durability_max`, `damage`, `armor`, `hypo`, `hyper`, `crafter`, `crafter_tribe`, `skill_bonus`, `loaded_ammo`, `quality`, `rating`, `c0`..`c5` paint regions, `drop_location`, `egg_*` for fertilized eggs, `dino_*` for cryopod items, etc). Default / unset fields are filtered, NaN floats dropped, `"Unknown"` crafter strings nulled.
 
 The low-level helpers are also available:
-- `export_cluster_uploads(cluster_invs, map_config=None) -> list[dict]` &mdash; tamed-shape records (incl. cryopod-as-item dinos) across the supplied cloud files
+- `export_cluster_uploads(cluster_invs, map_config=None) -> list[dict]`: tamed-shape records (incl. cryopod-as-item dinos) for every upload in the supplied cloud files, each tagged with its `cluster_file`
 - `export_cluster_items(cluster_invs) -> list[dict]` &mdash; every uploaded item across the supplied cloud files
 
 ## Package Structure
@@ -616,7 +617,7 @@ All four expose `from_*` constructors and `to_dict()` for serialization.
 | `export_tribe_logs(save)` | `list[dict]` | `ASV_TribeLogs` records |
 | `export_map_structures(save, map_config=None)` | `list[dict]` | `ASV_MapStructures` records |
 | `export_all(save, map_config=None, cluster=None)` | `dict[str, list[dict]]` | All seven exports keyed by ASV filename stem. `cluster` accepts a directory path or pre-loaded `CloudInventory` iterable; splices cluster tames into `ASV_Tamed` and cluster items into `ASV_Players[i].inventory` |
-| `export_cluster_uploads(cluster_inventories, map_config=None)` | `list[dict]` | Tamed-shape records for creatures stored in cluster `CloudInventory` files (decoded from `ArkTamedDinosData[].DinoData` blobs and `ArkItems[].CustomItemDatas` cryopod blobs) |
+| `export_cluster_uploads(cluster_inventories, map_config=None)` | `list[dict]` | Tamed-shape records for creatures stored in cluster `CloudInventory` files (decoded from `ArkTamedDinosData[].DinoData` blobs and `ArkItems[].CustomItemDatas` cryopod blobs). Each record carries `cluster_file`. Every upload is kept, with no de-dup: records sharing a `dinoid` are copies of one dino |
 | `export_cluster_items(cluster_inventories)` | `list[dict]` | Every uploaded item across the supplied cloud files, snake_case flat stats included |
 | `export_cloud_inventory(cloud, map_config=None)` | `dict[str, list[dict]]` | Standalone inspection of a single `CloudInventory`. Returns `{"ASV_Tamed": [...], "ASV_Items": [...]}` for staff tools that need to see one user's obelisk file without worldsave context |
 | `export_to_files(save, output_dir, map_config=None, wrap=True, cluster=None, compact=False)` | `list[Path]` | Writes each export to `<dir>/<ASV_Name>.json`. `wrap=True` (default) emits the legacy `{map, day, time, data}` envelope; `wrap=False` writes the flat list |
@@ -680,18 +681,17 @@ logging.getLogger("arkparser").setLevel(logging.DEBUG)
 
 ### Known limitation: ASA cryopod property blocks are partially decoded
 
-ASA cryopods (`PrimalItem_WeaponEmptyCryopod_C`, `SoulTrap`, `Vivarium`, `DinoBall`) store the embedded creature snapshot inside the item's `CustomItemDatas.CustomDataBytes.ByteArrays[0]` as a **zlib + custom-RLE compressed `AsaDataStore` blob**. The parser surfaces the snapshot via the simpler `CustomDataStrings` / `CustomDataFloats` accessors, exposing **species, tamed name, level, color regions, and `CurrentStatusValues[0..11]`** on each cryopodded creature.
+ASA cryopods (`PrimalItem_WeaponEmptyCryopod_C`, `SoulTrap`, `Vivarium`, `DinoBall`) store the embedded creature snapshot inside the item's `CustomItemDatas.CustomDataBytes.ByteArrays[0]` as a **zlib + custom-RLE compressed `AsaDataStore` blob**. The parser surfaces the snapshot via the simpler `CustomDataStrings` / `CustomDataFloats` accessors, exposing **species, tamed name, level, color regions, and `CurrentStatusValues[0..11]`** on each cryopodded creature. The **dino id** (`DinoID1` / `DinoID2`, so `id` / `dinoid`) is read from the blob itself: unpacked, its property names are indexes into the engine's built-in name table (DinoID1 = 23, UInt32Property = 24, DinoID2 = 25), so the two labelled halves are found directly. This covers cryopods on the map and in cluster files alike; the item's own `AssociatedDinoID1/2` fields repeat the id on most pods but are missing or 0 on some. ASA dinos uploaded straight from an obelisk (`ArkTamedDinosData`) are built from that entry's plain fields instead (`DinoID1` / `DinoID2`, `DinoNameInMap`, `DinoName`), so they carry id, class, name and level but no stats or colors.
 
 What is **NOT yet extracted** from ASA cryopod blobs:
 
-- `DinoID1` / `DinoID2` (and therefore `id` / `dinoid`)
 - `TamingTeamID` / `TargetingTeam` (and therefore `tribeid`)
 - `TamerString`, `OwningPlayerID`, `OwningPlayerName`
 - `TamedOnServerName`, `UploadedFromServerName`
 - `BaseCharacterLevel` vs `ExtraCharacterLevel` split (only the displayed total surfaces)
 - Mutation counts, imprint quality, ancestors, behavioural toggles, etc.
 
-ASA cryopod records therefore come back with `tribeid: 0`, `tamer: ""`, `dinoid: "0"`, `imprint: 0.0` on the otherwise-rich tamed schema. The compressed property block at the C#-reported `PropertyOffset + 1` decompresses cleanly through both zlib and the custom RLE (matching `AsaCompressedData.cs` byte-for-byte), and the surrounding `AsaGameObject` headers parse correctly, but the property-list bytes that follow do **not** form valid name-table references under any alignment we tried (including the layout `AsaPropertyRegistry.ReadProperty` uses). The legacy AsaSavegameToolkit wraps `ReadProperties` in a swallowing try/catch (`AsaGameObject.cs:178-193`), so it is plausible that **no current open-source tool extracts this data** either.
+ASA cryopod records therefore come back with `tribeid: 0`, `tamer: ""`, `imprint: 0.0` on the otherwise-rich tamed schema. The compressed property block at the C#-reported `PropertyOffset + 1` decompresses cleanly through both zlib and the custom RLE (matching `AsaCompressedData.cs` byte-for-byte), and the surrounding `AsaGameObject` headers parse correctly, but the property-list bytes that follow do **not** form valid name-table references under any alignment we tried (including the layout `AsaPropertyRegistry.ReadProperty` uses). The legacy AsaSavegameToolkit wraps `ReadProperties` in a swallowing try/catch (`AsaGameObject.cs:178-193`), so it is plausible that **no current open-source tool extracts this data** either.
 
 **ASE cryopod records are fully populated** via the in-place property-list blob, `from_cryopod_bytes` surfaces every legacy ASV_Tamed field.
 
