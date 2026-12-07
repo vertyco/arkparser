@@ -1752,20 +1752,27 @@ def _cryo_tamed_record(
     cryo: CryopodCreature,
     map_config: MapConfig | None,
     empty_lookup: dict[t.Any, t.Any],
-    upload_time: int = 0,
+    upload_time: int,
+    inv: CloudInventory,
 ) -> dict[str, t.Any]:
-    """Decode one cryopod blob into a tamed record flagged ``cryo=True``.
+    """Decode one cluster-uploaded creature blob into a tamed record flagged ``cryo=True``.
 
-    ``upload_time`` (unix seconds; cluster uploads only) populates
-    ``uploadedTime`` to match legacy (ContentContainer.cs:387-389); 0 omits it.
+    ``upload_time`` (unix seconds) populates ``uploadedTime`` to match legacy
+    (ContentContainer.cs:387-389); 0 omits it. ``inv`` is the cluster file the
+    creature was uploaded in; its name becomes ``cluster_file`` (None when it
+    was loaded from bytes and has no name).
     """
     actor, status = _cryo_props_to_synthetic(cryo)
     # Cluster-UPLOADED creatures are not cryo/vivarium in legacy terms (their
     # IsInCryo is false), so legacy keeps their id positive, so do NOT negate.
     # Only genuine in-world cryopod/vivarium creatures negate, via
     # _export_world_cryopods passing stored=True directly to _tamed_dict.
-    record = _tamed_dict(actor, status, empty_lookup, map_config)
+    # The cluster file stands in for the save only for its engine (is_asa
+    # picks the dinoid form, so an ASA copy matches the same dino on an ASA
+    # map); it has no game clock, so in-game times stay unset.
+    record = _tamed_dict(actor, status, empty_lookup, map_config, inv)
     record["cryo"] = True
+    record["cluster_file"] = inv.source_path.name if inv.source_path is not None else None
     ut = _int(upload_time)
     if ut:
         # uploadedTime doubles as the downstream "is uploaded" discriminator.
@@ -1776,24 +1783,54 @@ def _cryo_tamed_record(
     return record
 
 
-def _append_unique_tame(
-    out: list[dict[str, t.Any]],
-    seen_ids: set[int],
-    record: dict[str, t.Any],
-) -> None:
-    """Append ``record`` unless a tame with the same non-zero dino id is present.
+def _cluster_file_tames(
+    inv: CloudInventory,
+    map_config: MapConfig | None,
+    empty_lookup: dict[t.Any, t.Any],
+) -> list[dict[str, t.Any]]:
+    """Tamed records for every creature uploaded in ONE cluster file.
 
-    Cluster cryopods can land in either ``ArkTamedDinosData`` or ``ArkItems``;
-    a creature present in both would otherwise be emitted twice. Records whose
-    dino id is 0 (unresolved, common on ASA partial decodes) are never deduped
-    so distinct unidentified tames are all preserved.
+    A dino uploaded straight from an obelisk lands in ``ArkTamedDinosData``;
+    an uploaded cryopod lands in ``ArkItems``. Each entry is its own upload,
+    so nothing is collapsed: two records with one dino id are two copies of
+    that dino, whether both sit in this file or one sits in another player's
+    file (``cluster_file`` tells those apart).
     """
-    did = _int(record.get("dinoid"))
-    if did and did in seen_ids:
-        return
-    if did:
-        seen_ids.add(did)
-    out.append(record)
+    assert hasattr(inv, "uploaded_items"), "cluster tames need a CloudInventory"
+    out: list[dict[str, t.Any]] = []
+    my_ark_data = normalize_indexed_data(inv.get_property_value("MyArkData"))
+    if not isinstance(my_ark_data, dict):
+        return out
+    dino_list = normalize_indexed_list(my_ark_data.get("ArkTamedDinosData"))
+    for entry in dino_list:
+        entry = normalize_indexed_data(entry)
+        if not isinstance(entry, dict):
+            continue
+        if getattr(inv, "is_asa", False):
+            cryo = CryopodCreature.from_asa_tamed_dino_entry(entry)
+        else:
+            dino_data = entry.get("DinoData")
+            byte_arr: bytes | list[int] | None = None
+            if isinstance(dino_data, (bytes, list)):
+                byte_arr = dino_data
+            elif isinstance(dino_data, dict):
+                inner = normalize_indexed_list(dino_data.get("ByteArrays"))
+                if inner and isinstance(inner[0], dict):
+                    byte_arr = inner[0].get("Bytes")
+            cryo = CryopodCreature.from_cryopod_bytes(byte_arr) if byte_arr else None
+        if cryo is None:
+            continue
+        upload_time = _int(entry.get("UploadTime"))
+        out.append(_cryo_tamed_record(cryo, map_config, empty_lookup, upload_time, inv))
+    # Cryopods uploaded as items embed a CryopodCreature in CustomItemDatas.
+    for item in inv.uploaded_items:
+        if _is_placeholder_item(item) or not item.is_cryopod:
+            continue
+        cryo = item.cryopod_creature
+        if cryo is None:
+            continue
+        out.append(_cryo_tamed_record(cryo, map_config, empty_lookup, _int(item.upload_time), inv))
+    return out
 
 
 def export_cluster_uploads(
@@ -1812,6 +1849,10 @@ def export_cluster_uploads(
     included here so a cluster export captures every cluster-resident dino
     regardless of which array it landed in.
 
+    Every upload is emitted, with no de-dup (as legacy ASVExport keeps every
+    ``ArkTamedDinosData`` entry): records sharing a dino id are copies of one
+    dino, and each names its file in ``cluster_file``.
+
     Args:
         cluster_inventories: ``CloudInventory`` instances loaded from a
             cluster directory.
@@ -1820,52 +1861,12 @@ def export_cluster_uploads(
 
     Returns:
         List of tamed dictionaries with ``cryo=True`` (cluster tames are
-        always stored in cryopods).
+        always stored in cryopods) and ``cluster_file`` set.
     """
     out: list[dict[str, t.Any]] = []
-    seen_ids: set[int] = set()
     empty_lookup: dict[t.Any, t.Any] = {}
     for inv in cluster_inventories:
-        my_ark_data = normalize_indexed_data(inv.get_property_value("MyArkData"))
-        if not isinstance(my_ark_data, dict):
-            continue
-        dino_list = normalize_indexed_list(my_ark_data.get("ArkTamedDinosData"))
-        for entry in dino_list:
-            entry = normalize_indexed_data(entry)
-            if not isinstance(entry, dict):
-                continue
-            dino_data = entry.get("DinoData")
-            byte_arr: list[int] | None = None
-            if isinstance(dino_data, list):
-                byte_arr = dino_data
-            elif isinstance(dino_data, dict):
-                inner = normalize_indexed_list(dino_data.get("ByteArrays"))
-                if inner and isinstance(inner[0], dict):
-                    byte_arr = inner[0].get("Bytes")
-            if not byte_arr:
-                continue
-            cryo = CryopodCreature.from_cryopod_bytes(byte_arr)
-            if cryo is None:
-                continue
-            upload_time = _int(entry.get("UploadTime"))
-            _append_unique_tame(
-                out,
-                seen_ids,
-                _cryo_tamed_record(cryo, map_config, empty_lookup, upload_time),
-            )
-        # Cryopods uploaded as items (rare but present, especially in ASA
-        # tribute transfers) embed a CryopodCreature in CustomItemDatas.
-        for item in inv.uploaded_items:
-            if _is_placeholder_item(item) or not item.is_cryopod:
-                continue
-            cryo = item.cryopod_creature
-            if cryo is None:
-                continue
-            _append_unique_tame(
-                out,
-                seen_ids,
-                _cryo_tamed_record(cryo, map_config, empty_lookup, _int(item.upload_time)),
-            )
+        out.extend(_cluster_file_tames(inv, map_config, empty_lookup))
     return out
 
 

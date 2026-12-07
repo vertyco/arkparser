@@ -382,7 +382,7 @@ class CryopodCreature:
     status_props: dict[str, t.Any] = field(default_factory=dict, repr=False)
 
     @classmethod
-    def from_cryopod_bytes(cls, byte_data: list[int]) -> CryopodCreature | None:
+    def from_cryopod_bytes(cls, byte_data: bytes | list[int]) -> CryopodCreature | None:
         """
         Parse creature data from cryopod CustomDataBytes.
 
@@ -737,6 +737,28 @@ class CryopodCreature:
         except Exception:
             logger.debug("Failed to parse ASA cryopod creature data", exc_info=True)
             return None
+
+    @classmethod
+    def from_asa_tamed_dino_entry(cls, entry: dict[str, t.Any]) -> CryopodCreature | None:
+        """A creature from the plain fields of an ASA ``ArkTamedDinosData`` entry.
+
+        ASA's ``DinoData`` blob is not the ASE layout :meth:`from_cryopod_bytes`
+        reads (that decoder returns None or junk on it), but the entry repeats
+        what an export needs: ``DinoNameInMap`` (class + instance), ``DinoName``
+        ("Name - Lvl N (Species)") and ``DinoID1`` / ``DinoID2``.
+
+        Pre: ``entry`` is one normalized entry. Post: returns None when the entry
+        names no class.
+        """
+        strings = [str(entry.get("DinoNameInMap") or ""), str(entry.get("DinoName") or ""), ""]
+        cryo = cls.from_asa_cryopod_data({"CustomDataStrings": strings})
+        if cryo is None or not cryo.class_name:
+            return None
+        cryo.dino_id1, cryo.dino_id2 = int(entry.get("DinoID1") or 0), int(entry.get("DinoID2") or 0)
+        if cryo.dino_id1 or cryo.dino_id2:
+            cryo.creature_props["DinoID1"] = cryo.dino_id1
+            cryo.creature_props["DinoID2"] = cryo.dino_id2
+        return cryo
 
     @property
     def unique_id(self) -> str:
