@@ -10,7 +10,9 @@ from __future__ import annotations
 import logging
 import math
 import re
+import struct
 import typing as t
+import zlib
 from dataclasses import dataclass, field
 
 from .common.binary_reader import BinaryReader
@@ -57,6 +59,67 @@ def _finite(value: t.Any, default: float) -> float:
     except (TypeError, ValueError):
         return default
     return result if math.isfinite(result) else default
+
+
+# An ASA cryopod's "Dino" blob (CustomDataBytes.ByteArrays[0], as the game's
+# GetDinoData writes it): uint32 tag 0x407 (0x406 older), uint32 packed size,
+# uint32 name-table offset, then zlib of the packed bytes. Packing squeezes
+# zero runs: F0 x is x; F1 x is F0|x>>4 then F0|x&15; F2..FE are that many
+# (low half) zero bytes; FF a b is 00 00 00 a 00 00 00 b 00 00 00. Unpacked,
+# property names are int32 indexes into the engine's built-in name table:
+# DinoID1 23, UInt32Property 24, DinoID2 25.
+_ASA_DINO_BLOB_TAGS = (0x406, 0x407)
+_ASA_DINO_BLOB_ESCAPE = re.compile(rb"[\xf0\xf1].|\xff..|[\xf2-\xfe]", re.S)
+
+
+def _expand_asa_dino_blob_escape(match: re.Match[bytes]) -> bytes:
+    token = match.group()
+    lead = token[0]
+    if lead == 0xF0:
+        return token[1:]
+    if lead == 0xF1:
+        return bytes((0xF0 | token[1] >> 4, 0xF0 | (token[1] & 0x0F)))
+    if lead == 0xFF:
+        return b"\0\0\0" + token[1:2] + b"\0\0\0" + token[2:3] + b"\0\0\0"
+    return bytes(lead & 0x0F)
+
+
+def _asa_dino_id_label(tag: int, name_index: int) -> bytes:
+    """The UInt32Property label in front of one id half: name index, 0, type index, 0, the tag's size words, a 0 byte."""
+    new = tag == 0x407
+    return struct.pack("<6I", name_index, 0, 24, 0, 0 if new else 4, 4 if new else 0) + b"\0"
+
+
+def _asa_dino_blob_ids(blob: bytes | list[int]) -> tuple[int, int] | None:
+    """Read DinoID1 / DinoID2 out of an ASA cryopod's compressed "Dino" blob.
+
+    Pre: ``blob`` is the raw byte array. Post: returns the two unsigned halves,
+    or ``None`` when the bytes are not a dino blob whose first DinoID1 label is
+    directly followed by a DinoID2 label. The dino itself is the first object
+    in the blob; a later pair belongs to another creature the blob carries
+    (seen on a Shastasaurus).
+    """
+    data = bytes(blob)
+    if len(data) < 14:
+        return None
+    tag, packed_size, _names_offset = struct.unpack_from("<3I", data)
+    if tag not in _ASA_DINO_BLOB_TAGS:
+        return None
+    try:
+        packed = zlib.decompress(data[12:])
+    except zlib.error:
+        return None
+    if len(packed) != packed_size:
+        return None
+    raw = _ASA_DINO_BLOB_ESCAPE.sub(_expand_asa_dino_blob_escape, packed)
+    first, second = _asa_dino_id_label(tag, 23), _asa_dino_id_label(tag, 25)
+    at1 = raw.find(first)
+    at2 = at1 + len(first) + 4
+    if at1 < 0 or raw[at2 : at2 + len(second)] != second or at2 + len(second) + 4 > len(raw):
+        return None
+    id1 = struct.unpack_from("<I", raw, at1 + len(first))[0]
+    id2 = struct.unpack_from("<I", raw, at2 + len(second))[0]
+    return id1, id2
 
 
 @dataclass
@@ -536,6 +599,15 @@ class CryopodCreature:
             custom_data = t.cast(dict[str, t.Any], normalize_indexed_data(custom_data))
             cryo = cls()
 
+            # The dino ID lives only in the compressed blob: the item's own
+            # AssociatedDinoID fields are missing or zero on some pods.
+            cryo_bytes = normalize_indexed_data(custom_data.get("CustomDataBytes", {}))
+            byte_arrays = normalize_indexed_list(cryo_bytes.get("ByteArrays")) if isinstance(cryo_bytes, dict) else []
+            if byte_arrays and isinstance(byte_arrays[0], dict) and byte_arrays[0].get("Bytes"):
+                ids = _asa_dino_blob_ids(byte_arrays[0]["Bytes"])
+                if ids is not None:
+                    cryo.dino_id1, cryo.dino_id2 = ids
+
             # Parse strings - need at least 3 for basic info
             strings = normalize_indexed_list(custom_data.get("CustomDataStrings"))
             if len(strings) >= 3:
@@ -633,11 +705,14 @@ class CryopodCreature:
 
             # Populate raw creature_props / status_props so the export
             # pipeline's _SyntheticGameObject adapter (which calls
-            # ``get_property_value``) sees the fields it expects. ARK
-            # cryopod CustomItemDatas blobs only carry a small subset of
-            # the original creature properties (no DinoID, no TribeID, no
-            # tamer string, etc.); surface what we have, leave the rest
-            # absent so consumers can detect the gap.
+            # ``get_property_value``) sees the fields it expects. Only the
+            # dino ID is read from the blob; the rest comes from the
+            # strings and floats (no TribeID, no tamer string, etc.).
+            # Surface what we have, leave the rest absent so consumers can
+            # detect the gap.
+            if cryo.dino_id1 or cryo.dino_id2:
+                cryo.creature_props["DinoID1"] = cryo.dino_id1
+                cryo.creature_props["DinoID2"] = cryo.dino_id2
             _stat_to_idx = {
                 "Health": 0, "Stamina": 1, "Torpidity": 2, "Oxygen": 3,
                 "Food": 4, "Water": 5, "Temperature": 6, "Weight": 7,

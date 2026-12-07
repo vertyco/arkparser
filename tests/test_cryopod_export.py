@@ -19,11 +19,21 @@ with ``cryo=True``. Two regressions tested here:
 
 from __future__ import annotations
 
+import struct
 import typing as t
+import zlib
+from pathlib import Path
 
+import pytest
+
+from arkparser import WorldSave
 from arkparser.data_models import CryopodCreature
 from arkparser.export import export_tamed
 from arkparser.game_objects.location import LocationData
+
+# A real ASA map save (not committed); the test that needs it skips when absent.
+_LOCAL_SAVES = Path(__file__).resolve().parent.parent / "references" / "local_saves"
+ASA_SCORCHED = _LOCAL_SAVES / "survival_ascended" / "scorchedearth_wp" / "ScorchedEarth_WP.ark"
 
 
 def _asa_blob(current: list[float], max_: list[float]) -> dict[str, object]:
@@ -89,6 +99,75 @@ def test_asa_cryopod_populates_creature_and_status_props() -> None:
     assert cryo.status_props.get("CurrentStatusValues_4") == 5000.0    # food
     assert cryo.status_props.get("CurrentStatusValues_7") == 200.0     # weight
     assert cryo.status_props.get("CurrentStatusValues_8") == 2.5       # melee
+
+
+def _asa_dino_blob(*pairs: tuple[int, int]) -> bytes:
+    """A minimal ASA "Dino" blob holding just DinoID1/DinoID2 label pairs, packed
+    and zipped the way the game's GetDinoData writes it (layout:
+    ServerAutomationASA DinoIds/Remint.h). Starts with an FF token (expands to
+    11 bytes)."""
+
+    def label(name_index: int) -> bytes:
+        return struct.pack("<6I", name_index, 0, 24, 0, 0, 4) + b"\0"
+
+    body = b"".join(label(23) + struct.pack("<I", a) + label(25) + struct.pack("<I", b) for a, b in pairs)
+    packed = bytearray(b"\xff\x07\x09")
+    at = 0
+    while at < len(body):
+        if body[at] == 0:
+            run = 1
+            while run < 14 and at + run < len(body) and body[at + run] == 0:
+                run += 1
+            packed.append(0xF0 | run if run >= 2 else 0)
+            at += run
+            continue
+        if body[at] >= 0xF0:
+            packed.append(0xF0)
+        packed.append(body[at])
+        at += 1
+    return struct.pack("<3I", 0x407, len(packed), 0) + zlib.compress(bytes(packed))
+
+
+def test_asa_cryopod_dino_id_comes_from_the_blob() -> None:
+    """ASA keeps a cryopod's dino id only inside the compressed "Dino" blob.
+    Regression: every ASA cryopod (map and cluster) exported dinoid "0"."""
+    entry = _asa_blob([0.0] * 11, [0.0] * 11)
+    entry["CustomDataBytes"] = {"ByteArrays": [{"Bytes": _asa_dino_blob((123456789, 0xF5F10203))}]}
+    cryo = CryopodCreature.from_asa_cryopod_data(entry)
+    assert cryo is not None
+    assert (cryo.dino_id1, cryo.dino_id2) == (123456789, 0xF5F10203)
+    pod = FakeObject(12, "PrimalItem_WeaponEmptyCryopod_C", is_item=True)
+    (record,) = export_tamed(FakeSave([pod], [(pod, cryo)]), None)
+    assert record["dinoid"] == str((123456789 << 32) | 0xF5F10203)
+
+    # The dino is the blob's first object; a later pair is a creature it carries.
+    entry["CustomDataBytes"] = {"ByteArrays": [{"Bytes": _asa_dino_blob((11, 22), (33, 44))}]}
+    cryo = CryopodCreature.from_asa_cryopod_data(entry)
+    assert cryo is not None and (cryo.dino_id1, cryo.dino_id2) == (11, 22)
+
+    # Bytes that are not one dino blob leave the id unset instead of guessing.
+    entry["CustomDataBytes"] = {"ByteArrays": [{"Bytes": struct.pack("<3I", 0x407, 64, 0) + b"not zlib"}]}
+    cryo = CryopodCreature.from_asa_cryopod_data(entry)
+    assert cryo is not None and (cryo.dino_id1, cryo.dino_id2) == (0, 0)
+
+
+def test_asa_map_cryopods_carry_their_dino_id() -> None:
+    """Every cryopod on a real ASA map decodes its id from the blob, and it
+    matches the item's AssociatedDinoID1/2 wherever those are set (they are
+    missing on some pods)."""
+    if not ASA_SCORCHED.exists():
+        pytest.skip(f"save fixture absent: {ASA_SCORCHED}")
+    save = WorldSave.load(ASA_SCORCHED)
+    pods = list(save.iter_cryopod_creatures())
+    assert pods and all(cryo.dino_id1 or cryo.dino_id2 for _, cryo in pods)
+    checked = 0
+    for obj, cryo in pods:
+        plain = (obj.get_property_value("AssociatedDinoID1") or 0, obj.get_property_value("AssociatedDinoID2") or 0)
+        if plain != (0, 0):
+            assert (cryo.dino_id1, cryo.dino_id2) == plain
+            checked += 1
+    assert checked > len(pods) // 2
+    assert "0" not in {r["dinoid"] for r in export_tamed(save) if r["cryo"]}
 
 
 def test_asa_cryopod_display_name_parses_level_and_species() -> None:
